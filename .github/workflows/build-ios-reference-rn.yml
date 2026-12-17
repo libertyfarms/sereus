@@ -55,7 +55,9 @@ jobs:
         run: bash scripts/eas-build-pre-install.sh
 
       - name: Build the workspace packages the app depends on
-        run: yarn workspaces foreach -Rpt --from '@serfab/reference-app-rn' --exclude '@serfab/reference-app-rn' run build
+        run: |
+          yarn workspace @serfab/cadre-core run build
+          yarn workspaces foreach -R --topological-dev --from '@serfab/reference-app-rn' --exclude '@serfab/reference-app-rn' --exclude '@serfab/cadre-core' run build
 
       - name: expo prebuild (iOS)
         working-directory: ${{ env.APP }}
