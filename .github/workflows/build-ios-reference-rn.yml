@@ -1,0 +1,90 @@
+name: Build iOS reference app (unsigned simulator build)
+
+# Fork experiment: does packages/reference-app-rn compile for iPhone from a clean
+# checkout? No signing secrets, no Apple account, nothing published.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [rn-ios-build]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ios-rn-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  simulator:
+    name: Simulator build (no signing)
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+      APP: packages/reference-app-rn
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Tool versions
+        run: |
+          node --version
+          xcodebuild -version
+          pod --version
+
+      # The root package.json resolves @optimystic/* and @quereus/* to sibling
+      # checkouts (link:/portal: ../optimystic, ../quereus). Strip those so they
+      # come from npm, as scripts/eas-build-pre-install.sh does for EAS.
+      - name: Strip sibling-checkout resolutions
+        run: |
+          node -e "
+          const fs=require('fs'); const p='package.json'; const pkg=JSON.parse(fs.readFileSync(p,'utf8'));
+          const keep={}; let n=0;
+          for (const [k,v] of Object.entries(pkg.resolutions||{})) { if (typeof v==='string' && /^(link|portal):\.\.\//.test(v)) n++; else keep[k]=v; }
+          if (Object.keys(keep).length) pkg.resolutions=keep; else delete pkg.resolutions;
+          fs.writeFileSync(p, JSON.stringify(pkg,null,2)+'\n'); console.log('removed',n,'sibling resolutions; kept',Object.keys(keep).length);
+          "
+
+      - name: Install (their EAS pre-install hook)
+        working-directory: ${{ env.APP }}
+        run: bash scripts/eas-build-pre-install.sh
+
+      - name: Build the workspace packages the app depends on
+        run: yarn workspaces foreach -Rpt --from '@serfab/reference-app-rn' --exclude '@serfab/reference-app-rn' run build
+
+      - name: expo prebuild (iOS)
+        working-directory: ${{ env.APP }}
+        run: npx expo prebuild --platform ios --no-install
+
+      - name: Install pods
+        working-directory: ${{ env.APP }}/ios
+        run: pod install
+
+      # react-native-nitro-modules 0.37 on React Native <= 0.83 (margelo/nitro#1573).
+      - name: Make glog headers textual
+        working-directory: ${{ env.APP }}/ios
+        run: |
+          f=Pods/Headers/Public/glog/glog.modulemap
+          ls -la Pods/Headers/Public/glog/ || true
+          if [ -f "$f" ]; then
+            rm -f "$f"
+            printf 'module glog {\n  textual header "glog/log_severity.h"\n  textual header "glog/logging.h"\n  textual header "glog/raw_logging.h"\n  textual header "glog/stl_logging.h"\n  textual header "glog/vlog_is_on.h"\n  export *\n}\n' > "$f"
+            cat "$f"
+          fi
+
+      - name: xcodebuild (Debug, iOS Simulator, no signing)
+        working-directory: ${{ env.APP }}/ios
+        run: |
+          set -o pipefail
+          ws=$(ls -d *.xcworkspace | head -1); scheme="${ws%.xcworkspace}"
+          echo "workspace=$ws scheme=$scheme"
+          xcodebuild -workspace "$ws" -scheme "$scheme" -configuration Debug -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO -quiet build 2>&1 \
+            | tee xcodebuild.log | grep -E ' error: |BUILD FAILED' || true
+          tail -3 xcodebuild.log
+          ! grep -qE 'BUILD FAILED| error: ' xcodebuild.log
